@@ -2,6 +2,7 @@
 #include "HookMacros.h"
 #include "Utils/HookSupport/VehCommon.h"
 #include "dllmain.h"
+#include <atomic>
 #include <cctype>
 #include <cstdlib>
 #include <windows.h>
@@ -14,6 +15,8 @@ namespace {
     // On int3 hit, ctx->Rcx is stored to the named output variable.
     CAPTURE_THIS_FUNC(GetAppIDForCurrentPipe, AppId_t,      g_steamEngine,    void*);
     CAPTURE_THIS_FUNC(GetAppDataFromAppInfo,  int64,        g_pCAppInfoCache, void*, AppId_t, const char*, uint8*, int32);
+
+    std::atomic<AppId_t> g_launchedAppId{0};
 
     AppId_t   g_OnlineFixRealAppId = 0;
     AppId_t   g_OnlineFixFakeAppId = kOnlineFixAppId;
@@ -98,6 +101,8 @@ namespace {
         AppId_t appId = static_cast<AppId_t>(pGameID->AppID(true));
 
         LOG_MISC_DEBUG("SpawnProcess hit: appid {} cmd=\"{}\"", appId, cmdLine ? cmdLine : "<null>");
+
+        g_launchedAppId.store(appId, std::memory_order_relaxed);
 
         if (FindFlagToken(cmdLine, "-noonlinefix")) {
             if (appId == g_OnlineFixRealAppId || !g_OnlineFixGamesPlayedSeen) {
@@ -205,6 +210,8 @@ namespace Hooks_Misc {
     void Install() {
         RESOLVE_C(CUtlBufferEnsureCapacity);
 
+        g_launchedAppId.store(0, std::memory_order_relaxed);
+
         ARM_CAPTURE_C(GetAppIDForCurrentPipe);
         ARM_CAPTURE_C(GetAppDataFromAppInfo);
 
@@ -218,6 +225,8 @@ namespace Hooks_Misc {
     }
 
     void Uninstall() {
+        // 热重载后要重新记录，避免沿用上一轮启动的 appid。
+        g_launchedAppId.store(0, std::memory_order_relaxed);
         UNHOOK_BEGIN();
         UNINSTALL_HOOK(BuildSpawnEnvBlock);
         UNINSTALL_HOOK(OptedInMask);
@@ -242,7 +251,14 @@ namespace Hooks_Misc {
     
     AppId_t ResolveAppId() {
         if (g_OnlineFixRealAppId) return g_OnlineFixRealAppId;
-        return GetAppIDForCurrentPipeWrap();
+
+        const AppId_t piped = GetAppIDForCurrentPipeWrap();
+        if (piped != 0) return piped;
+
+        // 管道查不到时退回启动时记下的 appid。带壳的 D 加密游戏在验票
+        // 阶段可能还没建立起可用的管道映射，现查会拿到 0，
+        // 调用方据此跳过处理就再也补不上了。
+        return g_launchedAppId.load(std::memory_order_relaxed);
     }
 
     bool IsOnlineFixActive() {
